@@ -1,0 +1,117 @@
+import os
+from copy import deepcopy
+import numpy as np
+import argparse
+import innvestigate.utils as iutils
+from keras.models import Model
+from keras.preprocessing import image
+from keras.utils import to_categorical
+import keras
+import tensorflow as tf
+from numpy import average, dot, linalg
+from utils import *
+from lrp import *
+from transfers import *
+
+
+def main():
+    sess = tf.InteractiveSession()
+    # acquire basic information
+    net_name = "InceptionV3"
+    start_id = 0
+    end_id= 1
+    result_dir = 'MI'
+    os.makedirs(result_dir, exist_ok=True)
+    print('\n' + result_dir, '\n')
+    file_lists = sorted(os.listdir(paths['Data']))
+
+    size, pre_pro = load_net(net_name, return_net=False)
+    batch_shape = [1, size, size, 3]
+    x_input = tf.placeholder(tf.float32, shape=batch_shape)
+    eps = 2.0 * 1.6
+    bound = 25.5
+    momentum = 1.0
+
+    net, _ = load_net(net_name,
+                      inp=pre_pro(x_input, backend=keras.backend, layers=keras.layers, models=keras.models,
+                                  utils=keras.utils))
+
+    prob_tensor = net.output
+
+    f_label = tf.placeholder(tf.int64)
+    s_label = tf.placeholder(tf.int64)
+    partial_model = Model(inputs=net.inputs, outputs=iutils.keras.graph.pre_softmax_tensors(net.outputs))
+    analysis_org = label_sglrp(partial_model, f_label)
+    analysis_adv = label_sglrp(partial_model, s_label)
+    rmsd = tf.log(tf.reduce_mean(analysis_org) / tf.reduce_mean(analysis_adv))
+    # rmsd = tf.reduce_mean(analysis_first)
+    # rmsd = tf.reduce_mean(tf.square(analysis_first - analysis_second))
+
+    # rmsd = cos(analysis_org, analysis_adv)
+    grad = tf.gradients(rmsd, x_input)[0]
+
+    initialize_uninitialized(sess)
+
+    for sam_id, file in enumerate(file_lists):
+        print(sam_id)
+        print(file)
+        if sam_id < start_id - 1: continue
+        if sam_id >= end_id: break
+        iter_done = 0
+        sample = process_sample(paths['Data'] + '/' + file, size)
+        sample_adv = sample
+        print(sample_adv.shape)
+        pred = sess.run(prob_tensor, feed_dict={x_input: [sample]})
+
+        sorted_indices = np.argsort(pred)  # 排序
+        # print(sorted_indices)
+        second_index = sorted_indices[0][-88]  # 第二大的下标
+        first_index = sorted_indices[0][-1]  # 原始标签
+
+        random_index = np.random.randint(2, 999)
+
+        x_min = np.clip(sample - bound, 0, 255)
+        x_max = np.clip(sample + bound, 0, 255)
+        g = sess.run(grad, feed_dict={x_input: [sample_adv], f_label: first_index, s_label: random_index})
+
+        noise1 = g[0] / np.mean(np.abs(g[0]))
+        noise1 = momentum * g[0] + noise1
+
+        if np.isnan(noise1[0][0][0]):
+            break
+        else:
+            sample_adv = sample_adv - eps * (noise1)
+
+        sample_adv = np.clip(sample_adv, x_min, x_max)
+
+        while iter_done < 9:
+            pred_adv = sess.run(prob_tensor, feed_dict={x_input: [sample_adv]})
+
+            adv_indices = np.argsort(pred_adv)  # 排序
+            # print(sorted_indices)
+            adv_index = adv_indices[0][-1]  # 对抗标签
+
+            x_min = np.clip(sample_adv - bound, 0, 255)
+            x_max = np.clip(sample_adv + bound, 0, 255)
+
+            g = sess.run(grad, feed_dict={x_input: [sample_adv], f_label: first_index, s_label: adv_index})
+
+            noise1 = g[0] / np.mean(np.abs(g[0]))
+            noise1 = momentum * g[0] + noise1
+
+            if np.isnan(noise1[0][0][0]):
+                break
+            else:
+                sample_adv = sample_adv - eps * (noise1)
+
+            sample_adv = np.clip(sample_adv, x_min, x_max)
+            iter_done = iter_done + 1
+
+        def save_imgs(img, path):
+            PIL.Image.fromarray(img.astype(np.uint8)).save(path)
+        save_imgs(sample_adv, result_dir + '/' + os.path.splitext(file)[0] + '.png')
+
+
+if __name__ == '__main__':
+    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+    main()
